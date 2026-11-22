@@ -92,13 +92,13 @@ if [ "${1:-}" = pack ]; then
     [ -d "$c/lora_adapter" ] && [ -f "$c/action_head--${s}_checkpoint.pt" ] && [ -f "$c/proprio_projector--${s}_checkpoint.pt" ] \
       || die "$c is incomplete (needs lora_adapter/, action_head and proprio_projector files)"
   done
-  tar czf cont_checkpoints_small.tgz --exclude='model-*.safetensors' --exclude='model.safetensors.index.json' $RUN--*_chkpt
+  tar czf ${RUN}_small.tgz --exclude='model-*.safetensors' --exclude='model.safetensors.index.json' $RUN--*_chkpt
   cp "$LOG" .
   { python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))"; nvidia-smi --query-gpu=name,driver_version --format=csv,noheader; } > env_b300.txt 2>&1 || true
-  ls -lh cont_checkpoints_small.tgz
+  ls -lh ${RUN}_small.tgz
   ensure_croc
   say "Sending. Give the code printed below to the first author privately (not in the GitHub issue)."
-  croc send cont_checkpoints_small.tgz "$RUN.log" env_b300.txt
+  croc send ${RUN}_small.tgz "$RUN.log" env_b300.txt
   exit 0
 fi
 
