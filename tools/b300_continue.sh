@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# Continue naive FT ttl_clean_ft_N100 from 20k to 40k steps on one Blackwell (B300) GPU.
+# Rebuttal fine-tuning runs on one Blackwell (B300) GPU.
 #
+# A) Continue naive FT ttl_clean_ft_N100 from 20k to 40k steps:
 #   CROC_SECRET=<code> bash tools/b300_continue.sh    # everything: data, env, rebuild 20k, start + verify training
 #   bash tools/b300_continue.sh status                # progress, validation loss, checkpoints
 #   bash tools/b300_continue.sh pack                  # pack the small checkpoint files and croc-send them back
+#
+# B) Control: pretrained LIBERO action head + FT, no decoder (100 demos, 0 -> 20k steps, seed 0):
+#   GPU=1 bash tools/b300_continue.sh prehead         # use a GPU that is not running (A)
+#   bash tools/b300_continue.sh status prehead
+#   bash tools/b300_continue.sh pack prehead
 #
 # Optional: WORK=<folder> (default ~/vla_cont), GPU=<index> (default 0).
 # Safe to re-run: finished steps are skipped. Everything is logged to $WORK/setup.log.
@@ -15,7 +21,8 @@ GPU=${GPU:-0}
 ENV_NAME=oft-b300
 CK=$WORK/runs
 BASE20=$CK/ttl_clean_ft_N100--20000_chkpt
-RUN=ttl_clean_ft_N100_cont
+EXP=cont; [ "${1:-}" = prehead ] || [ "${2:-}" = prehead ] && EXP=prehead
+if [ $EXP = prehead ]; then RUN=ttl_prehead_ft_N100; else RUN=ttl_clean_ft_N100_cont; fi
 LOG=$WORK/$RUN.log
 PIDF=$WORK/$RUN.pid
 OFT_COMMIT=e4287e94541f459edc4feabc4e181f537cd569a8
@@ -116,7 +123,7 @@ say "2/6 OpenVLA-OFT code (pinned commit + patch)"
 if [ ! -d "$WORK/openvla-oft/.git" ]; then git clone -q https://github.com/moojink/openvla-oft.git "$WORK/openvla-oft"; fi
 cd "$WORK/openvla-oft"
 if git apply --reverse --check "$REPO_DIR/patches/openvla-oft.patch" 2>/dev/null; then echo "patch already applied"
-else git checkout -q $OFT_COMMIT && git apply "$REPO_DIR/patches/openvla-oft.patch"; fi
+else git checkout -q -f $OFT_COMMIT && git apply "$REPO_DIR/patches/openvla-oft.patch"; fi   # -f: replace an older patch
 
 # ------------------------------------------------------------------ 3. environment
 say "3/6 Python environment for Blackwell"
@@ -145,9 +152,10 @@ fi
 conda activate "$ENV_NAME"
 
 # ------------------------------------------------------------------ 4. rebuild + verify the 20k checkpoint
-say "4/6 Rebuild the 20k checkpoint and check it against the original"
-if [ ! -f "$WORK/.ckpt20k_ok" ]; then
+say "4/6 Base model download (and, for the continuation, rebuild + check the 20k checkpoint)"
+[ -f "$WORK/base_libero_spatial/action_head--150000_checkpoint.pt" ] || \
   python -c "from huggingface_hub import snapshot_download; snapshot_download('$BASE_REPO', revision='$BASE_REV', local_dir='$WORK/base_libero_spatial')"
+if [ $EXP = cont ] && [ ! -f "$WORK/.ckpt20k_ok" ]; then
   CUDA_VISIBLE_DEVICES=$GPU python vla-scripts/merge_lora_weights_and_save.py \
     --base_checkpoint "$WORK/base_libero_spatial" --lora_finetuned_checkpoint_dir "$BASE20"
   python "$REPO_DIR/tools/ckpt_fingerprint.py" check "$BASE20" "$REPO_DIR/tools/ttl_clean_ft_N100--20000.fingerprint.json" \
@@ -156,16 +164,25 @@ if [ ! -f "$WORK/.ckpt20k_ok" ]; then
 fi
 
 # ------------------------------------------------------------------ 5. start training
-say "5/6 Start training 20k -> 40k (constant lr 5e-5, batch 1 x grad-accum 8, one GPU)"
+used=$(nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits | tr -d ' ')
+[ "${used:-0}" -lt 2000 ] || die "GPU $GPU is busy (${used} MiB used). Pick a free one: GPU=<index> bash $0 ${1:-}"
+if [ $EXP = prehead ]; then
+  say "5/6 Start training: pretrained LIBERO head + FT, no decoder, 0 -> 20k (same recipe as the paper's naive FT)"
+  TRAIN_ARGS=(--vla_path "$WORK/base_libero_spatial" --learning_rate 5e-4 --lr_warmup_steps 1000 --num_steps_before_decay 15000 --max_steps 20001)
+  export OPENVLA_ACTION_HEAD_INIT=$WORK/base_libero_spatial/action_head--150000_checkpoint.pt
+  unset OPENVLA_EMB_DECODER OPENVLA_OUTPUT_ADAPTER
+else
+  say "5/6 Start training 20k -> 40k (constant lr 5e-5, batch 1 x grad-accum 8, one GPU)"
+  TRAIN_ARGS=(--vla_path "$BASE20" --resume True --resume_step 20000 --learning_rate 5e-5 --lr_warmup_steps 0 --num_steps_before_decay 1000000 --max_steps 40001)
+fi
 export COLUMNS=200 CUDA_VISIBLE_DEVICES=$GPU OPENVLA_MAX_TRAIN_TRAJECTORIES=100 WANDB_MODE=offline WANDB_SILENT=true TOKENIZERS_PARALLELISM=false
 [ -f "$LOG" ] && mv "$LOG" "$LOG.$(date +%s).old"
 setsid nohup "$CONDA_BASE/envs/$ENV_NAME/bin/torchrun" --standalone --nnodes=1 --nproc-per-node=1 vla-scripts/finetune.py \
-  --vla_path "$BASE20" --resume True --resume_step 20000 \
+  "${TRAIN_ARGS[@]}" \
   --data_root_dir "$WORK/datasets/rlds" --dataset_name calvin_task_d --run_root_dir "$CK" \
   --use_l1_regression True --use_diffusion False --use_film False --num_images_in_input 2 --use_proprio True \
   --batch_size 1 --grad_accumulation_steps 8 --seed 0 \
-  --learning_rate 5e-5 --lr_warmup_steps 0 --num_steps_before_decay 1000000 \
-  --max_steps 40001 --use_val_set True --val_freq 2500 --val_time_limit 180 \
+  --use_val_set True --val_freq 2500 --val_time_limit 180 \
   --save_freq 5000 --save_latest_checkpoint_only False --image_aug True \
   --use_lora True --lora_rank 32 --merge_lora_during_training True \
   --run_id_override $RUN > "$LOG" 2>&1 < /dev/null &
@@ -178,14 +195,20 @@ for _ in $(seq 1 240); do
   train_alive || { tail -30 "$LOG"; die "training exited during start-up"; }
   tail -c 2000 "$LOG" | tr '\r' '\n' | grep -aq "[0-9]/20001\|[0-9]/40001" && break
 done
-c1=$(grep -ac "Loading checkpoint.*20000_checkpoint" "$LOG" || true)
+if [ $EXP = prehead ]; then c1=$(grep -ac "EMB_DECODER\] action head initialised from.*newly initialised: \[\]" "$LOG" || true)
+else c1=$(grep -ac "Loading checkpoint.*20000_checkpoint" "$LOG" || true); fi
 c2=$(grep -a -A1 "DEMO_BUDGET\] split restricted" "$LOG" | grep -ac "train\[:100\]" || true)   # rich may wrap the line
 c3=$(grep -ac "Using training seed: 0" "$LOG" || true)
-echo "checkpoint 20k loaded: $c1 | first 100 demos only: $c2 | seed 0: $c3"
+echo "start weights loaded ($EXP): $c1 | first 100 demos only: $c2 | seed 0: $c3"
 if [ "$c1" -lt 1 ] || [ "$c2" -lt 1 ] || [ "$c3" -lt 1 ]; then
   kill -- -"$(cat "$PIDF")" 2>/dev/null || true
   die "start-up check failed, training stopped"
 fi
 say "All checks passed. Training runs in the background; you can log out."
-echo "  progress:            bash $0 status"
-echo "  when 40k is saved:   bash $0 pack      (35k is enough if you need the GPU back)"
+if [ $EXP = prehead ]; then
+  echo "  progress:            bash $0 status prehead"
+  echo "  when 20k is saved:   bash $0 pack prehead"
+else
+  echo "  progress:            bash $0 status"
+  echo "  when 40k is saved:   bash $0 pack      (35k is enough if you need the GPU back)"
+fi

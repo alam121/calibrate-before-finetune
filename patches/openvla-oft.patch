@@ -79,10 +79,10 @@ index c14c9dc..b0b0b55 100644
  
  def get_action_from_server(
 diff --git a/prismatic/models/action_heads.py b/prismatic/models/action_heads.py
-index 0f5d63b..7c48ff5 100644
+index 0f5d63b..c558547 100644
 --- a/prismatic/models/action_heads.py
 +++ b/prismatic/models/action_heads.py
-@@ -94,6 +94,19 @@ class L1RegressionActionHead(nn.Module):
+@@ -94,6 +94,28 @@ class L1RegressionActionHead(nn.Module):
          self.model = MLPResNet(
              num_blocks=2, input_dim=input_dim*ACTION_DIM, hidden_dim=hidden_dim, output_dim=action_dim
          )
@@ -99,10 +99,19 @@ index 0f5d63b..7c48ff5 100644
 +            self.adapter_b = nn.Parameter(torch.zeros(6))
 +            self.adapter_grip_s = nn.Parameter(torch.ones(1))
 +            self.adapter_grip_c = nn.Parameter(torch.zeros(1))
++        # Rebuttal baseline (UniAct-style embodiment decoder): a learned nonlinear per-embodiment decoder
++        # a_out = a + MLP(a) on top of a (pretrained, source-convention) action head. Last layer zero-initialised,
++        # so it starts as the identity. Off unless OPENVLA_EMB_DECODER=1.
++        self.use_emb_decoder = os.environ.get("OPENVLA_EMB_DECODER", "") == "1"
++        if self.use_emb_decoder:
++            self.emb_decoder = nn.Sequential(nn.Linear(action_dim, 256), nn.GELU(), nn.Linear(256, 256), nn.GELU(),
++                                             nn.Linear(256, action_dim))
++            nn.init.zeros_(self.emb_decoder[-1].weight)
++            nn.init.zeros_(self.emb_decoder[-1].bias)
  
      def predict_action(self, actions_hidden_states):
          # actions_hidden_states: last hidden states of Transformer corresponding to action tokens in sequence
-@@ -104,6 +117,10 @@ class L1RegressionActionHead(nn.Module):
+@@ -104,6 +126,12 @@ class L1RegressionActionHead(nn.Module):
          device = actions_hidden_states.device
          rearranged_actions_hidden_states = actions_hidden_states.reshape(batch_size, NUM_ACTIONS_CHUNK, -1)
          action = self.model(rearranged_actions_hidden_states)
@@ -110,6 +119,8 @@ index 0f5d63b..7c48ff5 100644
 +            arm =action[..., :6] @ self.adapter_W.to(action.dtype) + self.adapter_b.to(action.dtype)
 +            grip = action[..., 6:] * self.adapter_grip_s.to(action.dtype) + self.adapter_grip_c.to(action.dtype)
 +            action = torch.cat((arm, grip), dim=-1)
++        if self.use_emb_decoder:
++            action = action + self.emb_decoder(action)
          return action
  
  
@@ -321,7 +332,7 @@ index bf848e9..7cf4b3b 100644
      "aloha1_fold_shorts_20_demos": aloha_dataset_transform,
      "aloha1_fold_shirt_30_demos": aloha_dataset_transform,
 diff --git a/vla-scripts/finetune.py b/vla-scripts/finetune.py
-index 940e485..06ef65e 100644
+index 940e485..18bea88 100644
 --- a/vla-scripts/finetune.py
 +++ b/vla-scripts/finetune.py
 @@ -5,6 +5,8 @@ Fine-tunes OpenVLA via LoRA.
@@ -385,7 +396,23 @@ index 940e485..06ef65e 100644
  def count_parameters(module: nn.Module, name: str) -> None:
      """
      Counts and prints the number of trainable parameters in a module.
-@@ -329,7 +355,7 @@ def run_forward_pass(
+@@ -258,6 +284,15 @@ def init_module(
+     if cfg.resume:
+         state_dict = load_checkpoint(module_name, cfg.vla_path, cfg.resume_step)
+         module.load_state_dict(state_dict)
++    elif module_name == "action_head" and os.environ.get("OPENVLA_ACTION_HEAD_INIT"):
++        # Rebuttal baseline: start from the pretrained (source-embodiment) action head instead of a fresh one.
++        init_path = os.environ["OPENVLA_ACTION_HEAD_INIT"]
++        sd = torch.load(init_path, map_location="cpu")
++        sd = {k[len("module."):] if k.startswith("module.") else k: v for k, v in sd.items()}
++        missing, unexpected = module.load_state_dict(sd, strict=False)
++        assert not unexpected, f"unexpected keys in {init_path}: {unexpected}"
++        assert all(k.startswith(("emb_decoder.", "adapter_")) for k in missing), f"missing keys: {missing}"
++        print(f"[EMB_DECODER] action head initialised from {init_path}; newly initialised: {missing}")
+ 
+     if to_bf16:
+         module = module.to(torch.bfloat16)
+@@ -329,7 +364,7 @@ def run_forward_pass(
              input_ids=batch["input_ids"].to(device_id),
              attention_mask=batch["attention_mask"].to(device_id),
              pixel_values=batch["pixel_values"].to(torch.bfloat16).to(device_id),
@@ -394,7 +421,7 @@ index 940e485..06ef65e 100644
              output_hidden_states=True,
              proprio=batch["proprio"] if use_proprio else None,
              proprio_projector=proprio_projector if use_proprio else None,
-@@ -503,7 +529,7 @@ def run_diffusion_sampling(
+@@ -503,7 +538,7 @@ def run_diffusion_sampling(
                  input_ids=batch["input_ids"].to(device_id),
                  attention_mask=batch["attention_mask"].to(device_id),
                  pixel_values=batch["pixel_values"].to(torch.bfloat16).to(device_id),
@@ -403,7 +430,7 @@ index 940e485..06ef65e 100644
                  output_hidden_states=True,
                  proprio=batch["proprio"] if use_proprio else None,
                  proprio_projector=proprio_projector if use_proprio else None,
-@@ -614,7 +640,8 @@ def save_training_checkpoint(
+@@ -614,7 +649,8 @@ def save_training_checkpoint(
      # Create directories and save dataset statistics (main process only)
      if distributed_state.is_main_process:
          os.makedirs(checkpoint_dir, exist_ok=True)
@@ -413,7 +440,7 @@ index 940e485..06ef65e 100644
          save_dataset_statistics(train_dataset.dataset_statistics, checkpoint_dir)
          print(f"Saving Model Checkpoint for Step {log_step}")
  
-@@ -625,7 +652,8 @@ def save_training_checkpoint(
+@@ -625,7 +661,8 @@ def save_training_checkpoint(
      if distributed_state.is_main_process:
          # Save processor and LoRA adapter
          processor.save_pretrained(checkpoint_dir)
@@ -423,7 +450,7 @@ index 940e485..06ef65e 100644
  
          # Save other components
          if cfg.use_proprio and proprio_projector is not None:
-@@ -748,6 +776,13 @@ def run_validation(
+@@ -748,6 +785,13 @@ def run_validation(
      # Log validation metrics to W&B
      if distributed_state.is_main_process:
          log_metrics_to_wandb(avg_val_metrics, "VLA Val", log_step, wandb)
@@ -437,7 +464,7 @@ index 940e485..06ef65e 100644
  
  
  @draccus.wrap()
-@@ -766,7 +801,9 @@ def finetune(cfg: FinetuneConfig) -> None:
+@@ -766,7 +810,9 @@ def finetune(cfg: FinetuneConfig) -> None:
      Returns:
          None.
      """
@@ -448,7 +475,7 @@ index 940e485..06ef65e 100644
      assert not (cfg.use_l1_regression and cfg.use_diffusion), (
          "Cannot do both L1 regression and diffusion. Please pick one of them!"
      )
-@@ -775,6 +812,14 @@ def finetune(cfg: FinetuneConfig) -> None:
+@@ -775,6 +821,14 @@ def finetune(cfg: FinetuneConfig) -> None:
      cfg.vla_path = cfg.vla_path.rstrip("/")
      print(f"Fine-tuning OpenVLA Model `{cfg.vla_path}` on `{cfg.dataset_name}`")
  
@@ -463,7 +490,7 @@ index 940e485..06ef65e 100644
      # Get experiment run ID
      run_id = get_run_id(cfg)
  
-@@ -854,6 +899,10 @@ def finetune(cfg: FinetuneConfig) -> None:
+@@ -854,6 +908,10 @@ def finetune(cfg: FinetuneConfig) -> None:
          vla = get_peft_model(vla, lora_config)
          vla.print_trainable_parameters()
  
@@ -474,7 +501,7 @@ index 940e485..06ef65e 100644
      # FiLM setup
      if cfg.use_film:
          count_parameters(vla.vision_backbone, "vla.vision_backbone (original)")
-@@ -871,8 +920,13 @@ def finetune(cfg: FinetuneConfig) -> None:
+@@ -871,8 +929,13 @@ def finetune(cfg: FinetuneConfig) -> None:
              vla.model.vision_backbone.load_state_dict(state_dict)
          vla.model.vision_backbone = vla.model.vision_backbone.to(device_id)
  
