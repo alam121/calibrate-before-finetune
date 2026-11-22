@@ -1,0 +1,94 @@
+{
+  "status": "complete",
+  "protocol_version": "1.0.0",
+  "run_id": "demoeff_calib_ft_N25__model-seed-0__n-100",
+  "method": "demoeff_calib_ft_N25",
+  "description": "Calibration + fine-tune, 25 demos, canonical labels.",
+  "model_seed": "0",
+  "official_sequence_seed": 0,
+  "sequence_seed_used": 1729,
+  "num_sequences": 100,
+  "started_utc": "2026-09-05T22:47:22.059222+00:00",
+  "protocol": {
+    "path": "<WORKSPACE>/calibrate-before-finetune/paper_experiments/task_free_calibration/demoeff_calib_ft_N25.generated.json",
+    "exists": true,
+    "kind": "file",
+    "size_bytes": 2137,
+    "mtime_ns": 1788648442030893433,
+    "sha256": "c487aa8c9ba1a6569251f47340944d87ac39b3728f2ea57b5ab71a07c5ea339d"
+  },
+  "evaluator": {
+    "path": "<WORKSPACE>/calvin/calvin_models/calvin_agent/evaluation/evaluate_policy.py",
+    "exists": true,
+    "kind": "file",
+    "size_bytes": 28181,
+    "mtime_ns": 1788592953620240975,
+    "sha256": "fde43329a2cc4f52feaba55cc60abecb574ea68175adca406065e9e712fc04be"
+  },
+  "server": {
+    "path": "<WORKSPACE>/openvla-oft/calvin_openvla_oft_server.py",
+    "exists": true,
+    "kind": "file",
+    "size_bytes": 35343,
+    "mtime_ns": 1788562513606986791,
+    "sha256": "7a6276171bf376bb41246defc9928fff6f8483a43260bc67e334702e30dbfabb"
+  },
+  "checkpoint": {
+    "path": "<WORKSPACE>/final_results/demo_efficiency_runs/demoeff_calib_ft_N25--8000_chkpt",
+    "exists": true,
+    "kind": "directory",
+    "size_bytes": 4096,
+    "mtime_ns": 1788648428139950609
+  },
+  "repositories": {
+    "benchmark": {
+      "root": "<WORKSPACE>/calibrate-before-finetune",
+      "revision": "4251494585ebfb6ed45221f140dd11716a871a4e",
+      "dirty": true
+    },
+    "calvin": {
+      "root": "<WORKSPACE>/calvin",
+      "revision": "fa03f01f19c65920e18cf37398a9ce859274af76",
+      "dirty": true
+    },
+    "openvla_oft": {
+      "root": "<WORKSPACE>/openvla-oft",
+      "revision": "e4287e94541f459edc4feabc4e181f537cd569a8",
+      "dirty": true
+    }
+  },
+  "commands": {
+    "server": "conda run --no-capture-output -n openvla-oft python -u <WORKSPACE>/openvla-oft/calvin_openvla_oft_server.py",
+    "client": "conda run --no-capture-output -n calvin_venv python -u <WORKSPACE>/calvin/calvin_models/calvin_agent/evaluation/evaluate_policy.py --dataset_path <WORKSPACE>/calvin/dataset/task_D_D --eval_log_dir <WORKSPACE>/calibrate-before-finetune/results/task_free_calibration/demo_efficiency/demoeff_calib_ft_N25__model-seed-0__n-100 --device 0 --num_sequences 100 --sequence_seed 1729 --custom_model"
+  },
+  "server_environment": {
+    "CALVIN_ACTION_SCALE": "1.0",
+    "CALVIN_CHUNK_SIZE": "8",
+    "CALVIN_GRIPPER_MODE": "normal",
+    "CALVIN_NUM_IMAGES_IN_INPUT": "2",
+    "CALVIN_SAVE_VIDEO": "0",
+    "CALVIN_STATIC_ONLY": "0",
+    "CALVIN_USE_PROPRIO": "0",
+    "OPENVLA_TASK_SUITE": "calvin_task_d",
+    "CALVIN_NATIVE_POLICY": "1",
+    "CALVIN_ADAPTER_PATH": "",
+    "CALVIN_EMBODIMENT_BRIDGE_PATH": "",
+    "CALVIN_TASK_FREE_CALIBRATION_PATH": "<WORKSPACE>/calibrate-before-finetune/data/task_free_calibration/calibrator_bitexact_pow2.json",
+    "CALVIN_TASK_FREE_CALIBRATION_CODE": "<WORKSPACE>/calibrate-before-finetune",
+    "CALVIN_TASK_FREE_CALIBRATE_ACTION": "1",
+    "CALVIN_TASK_FREE_CALIBRATE_PROPRIO": "0",
+    "CALVIN_TASK_FREE_CALIBRATE_VISION": "0",
+    "CUDA_VISIBLE_DEVICES": "0",
+    "OPENVLA_CHECKPOINT": "moojink/openvla-7b-oft-finetuned-libero-spatial",
+    "OPENVLA_COMPONENT_CHECKPOINT": "<WORKSPACE>/final_results/demo_efficiency_runs/demoeff_calib_ft_N25--8000_chkpt"
+  },
+  "client_environment": {
+    "CALVIN_DEPLOYMENT_ACTION_MATRIX": "[[0, -2, 0, 0, 0, 0], [4, 0, 0, 0, 0, 0], [0, 0, 2, 0, 0, 0], [0, 0, 0, 0, -4, 0], [0, 0, 0, 2, 0, 0], [0, 0, 0, 0, 0, 8]]",
+    "CALVIN_DEPLOYMENT_GRIPPER_POLARITY": "-1"
+  },
+  "preexisting_gpu_processes": [],
+  "return_code": 0,
+  "finished_utc": "2026-09-05T23:09:29.310874+00:00",
+  "memory": null,
+  "gpu_released_after_cleanup": true
+}

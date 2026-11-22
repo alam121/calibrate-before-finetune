@@ -1,0 +1,51 @@
+{
+  "calvin_tasks": [
+    "close_drawer",
+    "lift_blue_block_drawer",
+    "lift_blue_block_slider",
+    "lift_blue_block_table",
+    "lift_pink_block_drawer",
+    "lift_pink_block_slider",
+    "lift_pink_block_table",
+    "lift_red_block_drawer",
+    "lift_red_block_slider",
+    "lift_red_block_table",
+    "move_slider_left",
+    "move_slider_right",
+    "open_drawer",
+    "place_in_drawer",
+    "place_in_slider",
+    "push_blue_block_left",
+    "push_blue_block_right",
+    "push_into_drawer",
+    "push_pink_block_left",
+    "push_pink_block_right",
+    "push_red_block_left",
+    "push_red_block_right",
+    "rotate_blue_block_left",
+    "rotate_blue_block_right",
+    "rotate_pink_block_left",
+    "rotate_pink_block_right",
+    "rotate_red_block_left",
+    "rotate_red_block_right",
+    "stack_block",
+    "turn_off_led",
+    "turn_off_lightbulb",
+    "turn_on_led",
+    "turn_on_lightbulb",
+    "unstack_block"
+  ],
+  "thesis_adapter_training_tasks": [
+    "open_drawer",
+    "close_drawer",
+    "move_slider_left",
+    "turn_on_led"
+  ],
+  "extended_adapter_training_tasks": "all_34_calvin_tasks",
+  "calvin_native_oft_training_tasks": "all_34_calvin_tasks",
+  "interpretation": {
+    "thesis_adapter": "Results on the other 30 tasks are exploratory unseen-task transfer.",
+    "extended_adapter": "This checkpoint cannot support an unseen-task claim because every CALVIN task was represented in training.",
+    "calvin_native_oft": "This is target-domain task coverage, not task-held-out generalisation."
+  }
+}

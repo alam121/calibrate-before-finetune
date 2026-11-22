@@ -1,0 +1,492 @@
+diff --git a/experiments/robot/openvla_utils.py b/experiments/robot/openvla_utils.py
+index c14c9dc..b0b0b55 100644
+--- a/experiments/robot/openvla_utils.py
++++ b/experiments/robot/openvla_utils.py
+@@ -294,7 +294,10 @@ def get_vla(cfg: Any) -> torch.nn.Module:
+         vla = _apply_film_to_vla(vla, cfg)
+ 
+     # Set number of images in model input
+-    vla.vision_backbone.set_num_images_in_input(cfg.num_images_in_input)
++    if hasattr(vla.vision_backbone, "set_num_images_in_input"):
++        vla.vision_backbone.set_num_images_in_input(cfg.num_images_in_input)
++    else:
++        print("[BASE_OPENVLA_PATCH] vision_backbone has no set_num_images_in_input(); skipping multi-image configuration.")
+ 
+     vla.eval()
+ 
+@@ -722,6 +725,7 @@ def get_vla_action(
+     proprio_projector: Optional[torch.nn.Module] = None,
+     noisy_action_projector: Optional[torch.nn.Module] = None,
+     use_film: bool = False,
++    return_features: bool = False,
+ ) -> List[np.ndarray]:
+     """
+     Generate action predictions with the VLA policy.
+@@ -740,6 +744,7 @@ def get_vla_action(
+     Returns:
+         List[np.ndarray]: Predicted actions
+     """
++    action_hidden_states = None
+     with torch.inference_mode():
+ 
+         # Collect all input images
+@@ -780,10 +785,27 @@ def get_vla_action(
+         # Generate action
+         if action_head is None:
+             # Standard VLA output (single-image inputs, discrete actions)
+-            action, _ = vla.predict_action(**inputs, unnorm_key=cfg.unnorm_key, do_sample=False)
++            pred = vla.predict_action(**inputs, unnorm_key=cfg.unnorm_key, do_sample=False)
++            action = pred[0] if isinstance(pred, tuple) else pred
++
++            # Base OpenVLA returns a single 7-D action, while the OFT eval loop expects
++            # an action chunk with shape (num_actions, action_dim). Convert (7,) -> (1, 7).
++            if hasattr(action, "detach"):
++                action = action.detach().cpu().numpy()
++            else:
++                action = np.asarray(action)
++
++            print(f"[BASE_OPENVLA_ACTION_DEBUG] raw_action_shape={action.shape}")
++
++            if action.ndim == 1:
++                action = action[None, :]
++            elif action.ndim == 0:
++                raise ValueError(f"Base OpenVLA returned scalar action: {action}")
++
++            print(f"[BASE_OPENVLA_ACTION_DEBUG] fixed_action_shape={action.shape}")
+         else:
+             # Custom action head for continuous actions
+-            action, _ = vla.predict_action(
++            action, action_hidden_states = vla.predict_action(
+                 **inputs,
+                 unnorm_key=cfg.unnorm_key,
+                 do_sample=False,
+@@ -794,8 +816,15 @@ def get_vla_action(
+                 use_film=use_film,
+             )
+ 
+-    # Return action chunk as list of actions
+-    return [action[i] for i in range(len(action))]
++    # Return action chunk as list of actions. Embodiment-bridge deployment can
++    # additionally request the frozen final-layer action-token representation;
++    # all existing callers retain the original list-only API.
++    action_list = [action[i] for i in range(len(action))]
++    if return_features:
++        if action_hidden_states is None:
++            raise RuntimeError("VLA action features were requested but the prediction path returned none")
++        return action_list, action_hidden_states
++    return action_list
+ 
+ 
+ def get_action_from_server(
+diff --git a/prismatic/models/action_heads.py b/prismatic/models/action_heads.py
+index 0f5d63b..7c48ff5 100644
+--- a/prismatic/models/action_heads.py
++++ b/prismatic/models/action_heads.py
+@@ -94,6 +94,19 @@ class L1RegressionActionHead(nn.Module):
+         self.model = MLPResNet(
+             num_blocks=2, input_dim=input_dim*ACTION_DIM, hidden_dim=hidden_dim, output_dim=action_dim
+         )
++        # Rebuttal (AAMAS 2705, Exp. 1): optional jointly-trained affine output adapter,
++        # a_out[:6] = a[:6] @ W + b (6x6 + 6) and gripper a_out[6] = s * a[6] + c (2): 44 parameters,
++        # initialised to the identity. Off unless OPENVLA_OUTPUT_ADAPTER=1, so existing checkpoints load unchanged.
++        import os
++        self.use_output_adapter = os.environ.get("OPENVLA_OUTPUT_ADAPTER", "") == "1"
++        # Ablation: keep the adapter parameters (so trained checkpoints load strictly) but apply the identity instead.
++        self.output_adapter_identity = os.environ.get("OPENVLA_OUTPUT_ADAPTER_IDENTITY", "") == "1"
++        if self.use_output_adapter:
++            assert action_dim == 7, action_dim
++            self.adapter_W = nn.Parameter(torch.eye(6))
++            self.adapter_b = nn.Parameter(torch.zeros(6))
++            self.adapter_grip_s = nn.Parameter(torch.ones(1))
++            self.adapter_grip_c = nn.Parameter(torch.zeros(1))
+ 
+     def predict_action(self, actions_hidden_states):
+         # actions_hidden_states: last hidden states of Transformer corresponding to action tokens in sequence
+@@ -104,6 +117,10 @@ class L1RegressionActionHead(nn.Module):
+         device = actions_hidden_states.device
+         rearranged_actions_hidden_states = actions_hidden_states.reshape(batch_size, NUM_ACTIONS_CHUNK, -1)
+         action = self.model(rearranged_actions_hidden_states)
++        if self.use_output_adapter and not self.output_adapter_identity:
++            arm =action[..., :6] @ self.adapter_W.to(action.dtype) + self.adapter_b.to(action.dtype)
++            grip = action[..., 6:] * self.adapter_grip_s.to(action.dtype) + self.adapter_grip_c.to(action.dtype)
++            action = torch.cat((arm, grip), dim=-1)
+         return action
+ 
+ 
+diff --git a/prismatic/vla/constants.py b/prismatic/vla/constants.py
+index 229ae94..0c096e2 100644
+--- a/prismatic/vla/constants.py
++++ b/prismatic/vla/constants.py
+@@ -44,12 +44,21 @@ BRIDGE_CONSTANTS = {
+     "ACTION_PROPRIO_NORMALIZATION_TYPE": NormalizationType.BOUNDS_Q99,
+ }
+ 
++CALVIN_CONSTANTS = {
++    "NUM_ACTIONS_CHUNK": 8,
++    "ACTION_DIM": 7,
++    "PROPRIO_DIM": 15,
++    "ACTION_PROPRIO_NORMALIZATION_TYPE": NormalizationType.BOUNDS_Q99,
++}
++
+ 
+ # Function to detect robot platform from command line arguments
+ def detect_robot_platform():
+     cmd_args = " ".join(sys.argv).lower()
+ 
+-    if "libero" in cmd_args:
++    if "calvin" in cmd_args:
++        return "CALVIN"
++    elif "libero" in cmd_args:
+         return "LIBERO"
+     elif "aloha" in cmd_args:
+         return "ALOHA"
+@@ -70,6 +79,8 @@ elif ROBOT_PLATFORM == "ALOHA":
+     constants = ALOHA_CONSTANTS
+ elif ROBOT_PLATFORM == "BRIDGE":
+     constants = BRIDGE_CONSTANTS
++elif ROBOT_PLATFORM == "CALVIN":
++    constants = CALVIN_CONSTANTS
+ 
+ # Assign constants to global variables
+ NUM_ACTIONS_CHUNK = constants["NUM_ACTIONS_CHUNK"]
+diff --git a/prismatic/vla/datasets/rlds/dataset.py b/prismatic/vla/datasets/rlds/dataset.py
+index f07215a..879653a 100644
+--- a/prismatic/vla/datasets/rlds/dataset.py
++++ b/prismatic/vla/datasets/rlds/dataset.py
+@@ -7,6 +7,7 @@ Core interface script for configuring and initializing RLDS datasets.
+ import copy
+ import inspect
+ import json
++import os
+ from functools import partial
+ from typing import Callable, Dict, List, Optional, Tuple, Union
+ 
+@@ -233,9 +234,74 @@ def make_dataset_from_rlds(
+     # construct the dataset
+     split = "train" if train else "val"
+ 
++    # --- demonstration-budget subsetting ------------------------------------
++    # Slice the split rather than calling .take() on the shuffled dataset:
++    # from_rlds shuffles, so .take(N) would draw a different N every run and the
++    # calibrated / uncalibrated arms at a given budget would not see the same
++    # demonstrations. Split slicing is deterministic storage order, so every
++    # budget is a prefix of the next and both arms are exactly paired.
++    _max_traj = os.environ.get("OPENVLA_MAX_TRAIN_TRAJECTORIES", "")
++    if train and _max_traj:
++        split = f"train[:{int(_max_traj)}]"
++        overwatch.info(f"[DEMO_BUDGET] split restricted to {split}")
++
+     dataset = dl.DLataset.from_rlds(builder, split=split, shuffle=shuffle, num_parallel_reads=num_parallel_reads)
+ 
+     dataset = dataset.traj_map(restructure, num_parallel_calls)
++
++    # --- calibrated-arm relabelling into the SOURCE action convention --------
++    # For the calibration+fine-tune arm the policy must keep the action
++    # convention it was pretrained in, and let the task-free calibrator convert
++    # to the target convention at deployment. Fine-tuning then only has to close
++    # the visual/task gap, not drag the action head onto a new output basis.
++    #
++    # This must happen BEFORE normalisation, because the calibrator is fitted on
++    # raw commanded actions and that is the space it is applied in at deployment.
++    # It must also bring its own statistics: the source convention is a wider
++    # space (37.9% of relabelled CALVIN actions fall outside CALVIN's own
++    # q01/q99), so normalising with target statistics would saturate a third of
++    # the training targets and the arm would fail for reasons unrelated to the
++    # hypothesis. The two are gated on one another so they cannot be mismatched.
++    _cal_path = os.environ.get("OPENVLA_CALIBRATOR_RELABEL_PATH", "")
++    _cal_stats = os.environ.get("OPENVLA_RELABEL_STATISTICS_PATH", "")
++    if train and bool(_cal_path) != bool(_cal_stats):
++        raise ValueError(
++            "OPENVLA_CALIBRATOR_RELABEL_PATH and OPENVLA_RELABEL_STATISTICS_PATH "
++            "must be set together: relabelling without matching statistics "
++            "saturates the training targets."
++        )
++    if train and _cal_path:
++        with open(_cal_path) as _fh:
++            _cal = json.load(_fh)
++        # NB: the serialised keys are action_to_delta / bias; `matrix` and
++        # `offset` are properties on LocalActionModel, not fields in the JSON.
++        _S = np.asarray(_cal["source"]["action_to_delta"], dtype=np.float64)
++        _T = np.asarray(_cal["target"]["action_to_delta"], dtype=np.float64)
++        _bS = np.asarray(_cal["source"]["bias"], dtype=np.float64)
++        _bT = np.asarray(_cal["target"]["bias"], dtype=np.float64)
++        # Inverse of calibrator.map_action's affine motion map.
++        _W = tf.constant((_T @ np.linalg.pinv(_S)).astype(np.float32), dtype=tf.float32)
++        _b = tf.constant(((_bT - _bS) @ np.linalg.pinv(_S)).astype(np.float32),
++                         dtype=tf.float32)
++        _pol = float(np.sign(_cal["source"]["gripper_slope"]
++                             * _cal["target"]["gripper_slope"]) or 1.0)
++
++        def _relabel_to_source(traj):
++            act = traj["action"]
++            motion = tf.linalg.matmul(act[:, :6], _W) + _b
++            grip = _pol * tf.where(act[:, 6:] >= 0.0, 1.0, -1.0)
++            traj["action"] = tf.concat([motion, grip], axis=-1)
++            return traj
++
++        dataset = dataset.traj_map(_relabel_to_source, num_parallel_calls)
++        with tf.io.gfile.GFile(_cal_stats, "r") as _fh:
++            dataset_statistics = tree_map(np.array, json.load(_fh)[name])
++        overwatch.info(
++            f"[CALIBRATED_ARM] relabelled actions into the source convention "
++            f"(gripper polarity {_pol:+.0f}) and loaded matching statistics from "
++            f"{_cal_stats}"
++        )
++
+     dataset = dataset.traj_map(
+         partial(
+             normalize_action_and_proprio,
+@@ -245,6 +311,26 @@ def make_dataset_from_rlds(
+         num_parallel_calls,
+     )
+ 
++    # --- distorted-interface action relabelling -----------------------------
++    # For the fine-tune-only arm the demonstrations must be expressed in the
++    # target robot's convention: to have a* executed under a deployment that
++    # applies H, the label must be H^-1 a*. The network then has to learn the
++    # interface from its demonstrations, which is exactly what calibration
++    # removes the need for.
++    _relabel = os.environ.get("OPENVLA_ACTION_RELABEL_MATRIX", "")
++    if train and _relabel:
++        _Hinv = tf.constant(np.linalg.inv(np.asarray(json.loads(_relabel), dtype=np.float32)),
++                            dtype=tf.float32)
++
++        def _relabel_actions(traj):
++            act = traj["action"]
++            motion = tf.linalg.matmul(act[:, :6], _Hinv)
++            traj["action"] = tf.concat([motion, act[:, 6:]], axis=-1)
++            return traj
++
++        dataset = dataset.traj_map(_relabel_actions, num_parallel_calls)
++        overwatch.info("[DEMO_BUDGET] relabelled action labels through H^-1")
++
+     return dataset, dataset_statistics
+ 
+ 
+diff --git a/prismatic/vla/datasets/rlds/oxe/configs.py b/prismatic/vla/datasets/rlds/oxe/configs.py
+index 3222e02..d54c23f 100644
+--- a/prismatic/vla/datasets/rlds/oxe/configs.py
++++ b/prismatic/vla/datasets/rlds/oxe/configs.py
+@@ -677,6 +677,14 @@ OXE_DATASET_CONFIGS = {
+         "state_encoding": StateEncoding.POS_EULER,
+         "action_encoding": ActionEncoding.EEF_POS,
+     },
++    ### CALVIN task-D dataset
++    "calvin_task_d": {
++        "image_obs_keys": {"primary": "rgb_static", "secondary": None, "wrist": "rgb_gripper"},
++        "depth_obs_keys": {"primary": None, "secondary": None, "wrist": None},
++        "state_obs_keys": ["robot_obs"],
++        "state_encoding": StateEncoding.POS_EULER,
++        "action_encoding": ActionEncoding.EEF_POS,
++    },
+     ### ALOHA fine-tuning datasets
+     "aloha1_fold_shorts_20_demos": {
+         "image_obs_keys": {"primary": "image", "secondary": None, "left_wrist": "left_wrist_image", "right_wrist": "right_wrist_image"},
+diff --git a/prismatic/vla/datasets/rlds/oxe/mixtures.py b/prismatic/vla/datasets/rlds/oxe/mixtures.py
+index c5a2862..21cc17d 100644
+--- a/prismatic/vla/datasets/rlds/oxe/mixtures.py
++++ b/prismatic/vla/datasets/rlds/oxe/mixtures.py
+@@ -212,6 +212,9 @@ OXE_NAMED_MIXTURES: Dict[str, List[Tuple[str, float]]] = {
+         ("libero_goal_no_noops", 1.0),
+         ("libero_10_no_noops", 1.0),
+     ],
++    "calvin_task_d": [
++        ("calvin_task_d", 1.0),
++    ],
+ 
+     # === ALOHA Fine-Tuning Datasets ===
+     "aloha1_fold_shorts_20_demos": [
+diff --git a/prismatic/vla/datasets/rlds/oxe/transforms.py b/prismatic/vla/datasets/rlds/oxe/transforms.py
+index bf848e9..7cf4b3b 100644
+--- a/prismatic/vla/datasets/rlds/oxe/transforms.py
++++ b/prismatic/vla/datasets/rlds/oxe/transforms.py
+@@ -841,6 +841,11 @@ def libero_dataset_transform(trajectory: Dict[str, Any]) -> Dict[str, Any]:
+     return trajectory
+ 
+ 
++def calvin_dataset_transform(trajectory: Dict[str, Any]) -> Dict[str, Any]:
++    """CALVIN export already uses native relative EEF actions and robot state."""
++    return trajectory
++
++
+ def aloha_dataset_transform(trajectory: Dict[str, Any]) -> Dict[str, Any]:
+     # Don't need to do anything because dataset is already in the correct format
+     return trajectory
+@@ -925,6 +930,7 @@ OXE_STANDARDIZATION_TRANSFORMS = {
+     "libero_goal_no_noops": libero_dataset_transform,
+     "libero_10_no_noops": libero_dataset_transform,
+     "libero_4_task_suites_no_noops": libero_dataset_transform,
++    "calvin_task_d": calvin_dataset_transform,
+     ### ALOHA fine-tuning datasets
+     "aloha1_fold_shorts_20_demos": aloha_dataset_transform,
+     "aloha1_fold_shirt_30_demos": aloha_dataset_transform,
+diff --git a/vla-scripts/finetune.py b/vla-scripts/finetune.py
+index 940e485..06ef65e 100644
+--- a/vla-scripts/finetune.py
++++ b/vla-scripts/finetune.py
+@@ -5,6 +5,8 @@ Fine-tunes OpenVLA via LoRA.
+ """
+ 
+ import os
++import json
++import random
+ import time
+ from collections import deque
+ from dataclasses import dataclass
+@@ -12,6 +14,8 @@ from pathlib import Path
+ from typing import Dict, Optional, Tuple, Type
+ 
+ import draccus
++import numpy as np
++import tensorflow as tf
+ import torch
+ import torch.distributed as dist
+ import torch.nn as nn
+@@ -83,6 +87,7 @@ class FinetuneConfig:
+     use_film: bool = False                           # If True, uses FiLM to infuse language inputs into visual features
+     num_images_in_input: int = 1                     # Number of images in the VLA input (default: 1)
+     use_proprio: bool = False                        # If True, includes robot proprioceptive state in input
++    train_vla: bool = True                           # If False, freezes the VLA and trains only target-side modules
+ 
+     # Training configuration
+     batch_size: int = 8                              # Batch size per device (total batch size = batch_size * num GPUs)
+@@ -90,6 +95,7 @@ class FinetuneConfig:
+     lr_warmup_steps: int = 0                         # Number of steps to warm up learning rate (from 10% to 100%)
+     num_steps_before_decay: int = 100_000            # Number of steps before LR decays by 10x
+     grad_accumulation_steps: int = 1                 # Number of gradient accumulation steps
++    seed: int = 0                                    # Random seed for Python, NumPy, TensorFlow, and PyTorch
+     max_steps: int = 200_000                         # Max number of training steps
+     use_val_set: bool = False                        # If True, uses validation set and log validation metrics
+     val_freq: int = 10_000                           # (When `use_val_set==True`) Validation set logging frequency in steps
+@@ -213,6 +219,26 @@ def wrap_ddp(module: nn.Module, device_id: int, find_unused: bool = False) -> DD
+     return DDP(module, device_ids=[device_id], find_unused_parameters=find_unused, gradient_as_bucket_view=True)
+ 
+ 
++class FrozenModuleWrapper(nn.Module):
++    """Expose a DDP-compatible ``module`` attribute while keeping a frozen VLA in eval mode."""
++
++    def __init__(self, module: nn.Module):
++        super().__init__()
++        self.module = module
++        self.module.requires_grad_(False)
++        self.module.eval()
++
++    def forward(self, *args, **kwargs):
++        # Target-side heads do not need gradients through the frozen representation.
++        with torch.no_grad():
++            return self.module(*args, **kwargs)
++
++    def train(self, mode: bool = True):
++        super().train(False)
++        self.module.eval()
++        return self
++
++
+ def count_parameters(module: nn.Module, name: str) -> None:
+     """
+     Counts and prints the number of trainable parameters in a module.
+@@ -329,7 +355,7 @@ def run_forward_pass(
+             input_ids=batch["input_ids"].to(device_id),
+             attention_mask=batch["attention_mask"].to(device_id),
+             pixel_values=batch["pixel_values"].to(torch.bfloat16).to(device_id),
+-            labels=batch["labels"],
++            labels=batch["labels"].to(device_id),
+             output_hidden_states=True,
+             proprio=batch["proprio"] if use_proprio else None,
+             proprio_projector=proprio_projector if use_proprio else None,
+@@ -503,7 +529,7 @@ def run_diffusion_sampling(
+                 input_ids=batch["input_ids"].to(device_id),
+                 attention_mask=batch["attention_mask"].to(device_id),
+                 pixel_values=batch["pixel_values"].to(torch.bfloat16).to(device_id),
+-                labels=batch["labels"],
++                labels=batch["labels"].to(device_id),
+                 output_hidden_states=True,
+                 proprio=batch["proprio"] if use_proprio else None,
+                 proprio_projector=proprio_projector if use_proprio else None,
+@@ -614,7 +640,8 @@ def save_training_checkpoint(
+     # Create directories and save dataset statistics (main process only)
+     if distributed_state.is_main_process:
+         os.makedirs(checkpoint_dir, exist_ok=True)
+-        os.makedirs(adapter_dir, exist_ok=True)
++        if cfg.use_lora:
++            os.makedirs(adapter_dir, exist_ok=True)
+         save_dataset_statistics(train_dataset.dataset_statistics, checkpoint_dir)
+         print(f"Saving Model Checkpoint for Step {log_step}")
+ 
+@@ -625,7 +652,8 @@ def save_training_checkpoint(
+     if distributed_state.is_main_process:
+         # Save processor and LoRA adapter
+         processor.save_pretrained(checkpoint_dir)
+-        vla.module.save_pretrained(adapter_dir)
++        if cfg.use_lora:
++            vla.module.save_pretrained(adapter_dir)
+ 
+         # Save other components
+         if cfg.use_proprio and proprio_projector is not None:
+@@ -748,6 +776,13 @@ def run_validation(
+     # Log validation metrics to W&B
+     if distributed_state.is_main_process:
+         log_metrics_to_wandb(avg_val_metrics, "VLA Val", log_step, wandb)
++        print(
++            "VALIDATION_METRICS_JSON "
++            + json.dumps({"step": log_step, **avg_val_metrics}, sort_keys=True),
++            flush=True,
++        )
++
++    return avg_val_metrics
+ 
+ 
+ @draccus.wrap()
+@@ -766,7 +801,9 @@ def finetune(cfg: FinetuneConfig) -> None:
+     Returns:
+         None.
+     """
+-    assert cfg.use_lora, "Only LoRA fine-tuning is supported. Please set --use_lora=True!"
++    assert cfg.use_lora or not cfg.train_vla, (
++        "Training VLA weights without LoRA is unsupported; use --train_vla=False for a frozen backbone."
++    )
+     assert not (cfg.use_l1_regression and cfg.use_diffusion), (
+         "Cannot do both L1 regression and diffusion. Please pick one of them!"
+     )
+@@ -775,6 +812,14 @@ def finetune(cfg: FinetuneConfig) -> None:
+     cfg.vla_path = cfg.vla_path.rstrip("/")
+     print(f"Fine-tuning OpenVLA Model `{cfg.vla_path}` on `{cfg.dataset_name}`")
+ 
++    # Seed every RNG used by model initialization and the RLDS input pipeline.
++    random.seed(cfg.seed)
++    np.random.seed(cfg.seed)
++    tf.random.set_seed(cfg.seed)
++    torch.manual_seed(cfg.seed)
++    torch.cuda.manual_seed_all(cfg.seed)
++    print(f"Using training seed: {cfg.seed}")
++
+     # Get experiment run ID
+     run_id = get_run_id(cfg)
+ 
+@@ -854,6 +899,10 @@ def finetune(cfg: FinetuneConfig) -> None:
+         vla = get_peft_model(vla, lora_config)
+         vla.print_trainable_parameters()
+ 
++    if not cfg.train_vla:
++        vla.requires_grad_(False)
++        print("VLA backbone frozen: training target-side modules only")
++
+     # FiLM setup
+     if cfg.use_film:
+         count_parameters(vla.vision_backbone, "vla.vision_backbone (original)")
+@@ -871,8 +920,13 @@ def finetune(cfg: FinetuneConfig) -> None:
+             vla.model.vision_backbone.load_state_dict(state_dict)
+         vla.model.vision_backbone = vla.model.vision_backbone.to(device_id)
+ 
+-    # Wrap VLA with DDP
+-    vla = wrap_ddp(vla, device_id, find_unused=True)
++    # DDP requires trainable parameters. A lightweight wrapper preserves the
++    # existing ``vla.module`` call sites for frozen single-GPU experiments.
++    vla = (
++        wrap_ddp(vla, device_id, find_unused=True)
++        if cfg.train_vla
++        else FrozenModuleWrapper(vla)
++    )
+ 
+     # If applicable, instantiate proprio projector
+     if cfg.use_proprio:

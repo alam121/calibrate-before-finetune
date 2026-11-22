@@ -1,0 +1,106 @@
+{
+  "protocol_version": "1.0.0",
+  "benchmark": "CALVIN ABC->D language-conditioned long-horizon evaluation",
+  "dataset": "calvin/dataset/task_D_D",
+  "num_sequences": 1000,
+  "sequence_length": 5,
+  "official_sequence_seed": 0,
+  "minimum_independent_training_seeds": 3,
+  "gpu": 0,
+  "environments": {
+    "policy": "openvla-oft",
+    "calvin": "calvin_venv"
+  },
+  "paths": {
+    "evaluator": "calvin/calvin_models/calvin_agent/evaluation/evaluate_policy.py",
+    "server": "openvla-oft/calvin_openvla_oft_server.py",
+    "results_root": "paper_experiments/calvin_baselines/runs"
+  },
+  "fixed_policy_settings": {
+    "OPENVLA_TASK_SUITE": "libero_spatial",
+    "CALVIN_CHUNK_SIZE": "8",
+    "CALVIN_ACTION_SCALE": "1.0",
+    "CALVIN_GRIPPER_MODE": "normal",
+    "CALVIN_STATIC_ONLY": "0",
+    "CALVIN_NUM_IMAGES_IN_INPUT": "2",
+    "CALVIN_USE_PROPRIO": "1",
+    "CALVIN_SAVE_VIDEO": "0"
+  },
+  "methods": {
+    "direct_openvla_oft": {
+      "kind": "server",
+      "description": "Direct LIBERO-trained OpenVLA-OFT transfer without an adapter.",
+      "checkpoint": "moojink/openvla-7b-oft-finetuned-libero-spatial",
+      "model_seeds": {"official": null},
+      "environment": {
+        "CALVIN_NATIVE_POLICY": "0",
+        "CALVIN_ADAPTER_PATH": ""
+      }
+    },
+    "thesis_adapter": {
+      "kind": "server",
+      "description": "Original 22-D state-conditioned thesis action adapter.",
+      "checkpoint": "moojink/openvla-7b-oft-finetuned-libero-spatial",
+      "model_seeds": {
+        "legacy": "final_results/calvin_action_adapter.pt"
+      },
+      "environment": {
+        "CALVIN_NATIVE_POLICY": "0"
+      },
+      "replication_status": "Only one archived training checkpoint; two additional training seeds are required."
+    },
+    "extended_adapter": {
+      "kind": "server",
+      "description": "All-34-task task-conditioned residual adapter v2.",
+      "checkpoint": "moojink/openvla-7b-oft-finetuned-libero-spatial",
+      "model_seeds": {
+        "7": "final_results/calvin_adapter_v2_multiseed/calvin_action_adapter_v2_seed7.pt",
+        "42": "final_results/calvin_action_adapter_v2.pt",
+        "123": "final_results/calvin_adapter_v2_multiseed/calvin_action_adapter_v2_seed123.pt"
+      },
+      "environment": {
+        "CALVIN_NATIVE_POLICY": "0"
+      },
+      "replication_status": "Seeds 7, 42, and 123 are trained; seeds 7 and 123 still require 1,000-sequence closed-loop evaluation."
+    },
+    "calvin_native_oft": {
+      "kind": "server",
+      "description": "CALVIN-native OpenVLA-OFT checkpoints selected by validation loss.",
+      "model_seeds": {
+        "0": "final_results/calvin_native_oft_runs/calvin_task_d_native_oft_lora32--35000_chkpt",
+        "1": "final_results/calvin_native_oft_runs/calvin_task_d_native_oft_lora32_seed1--35000_chkpt",
+        "2": "final_results/calvin_native_oft_runs/calvin_task_d_native_oft_lora32_seed2--30000_chkpt"
+      },
+      "environment": {
+        "CALVIN_NATIVE_POLICY": "1",
+        "CALVIN_ADAPTER_PATH": "",
+        "OPENVLA_TASK_SUITE": "calvin_task_d"
+      }
+    },
+    "calvin_native_oft_no_proprio": {
+      "kind": "server",
+      "description": "CALVIN-native OpenVLA-OFT trained and evaluated with two cameras and no robot-state input.",
+      "model_seeds": {
+        "0": "final_results/calvin_native_oft_runs/calvin_task_d_native_oft_lora32_no_proprio_seed0--35000_chkpt",
+        "1": "final_results/calvin_native_oft_runs/calvin_task_d_native_oft_lora32_no_proprio_seed1--35000_chkpt",
+        "2": "final_results/calvin_native_oft_runs/calvin_task_d_native_oft_lora32_no_proprio_seed2--35000_chkpt"
+      },
+      "environment": {
+        "CALVIN_NATIVE_POLICY": "1",
+        "CALVIN_ADAPTER_PATH": "",
+        "OPENVLA_TASK_SUITE": "calvin_task_d",
+        "CALVIN_STATIC_ONLY": "0",
+        "CALVIN_NUM_IMAGES_IN_INPUT": "2",
+        "CALVIN_USE_PROPRIO": "0"
+      },
+      "replication_status": "All three checkpoints are trained and validation-selected; seed 0 is evaluated and seeds 1 and 2 require 1,000-sequence evaluation."
+    },
+    "official_mcil": {
+      "kind": "calvin_native",
+      "description": "Official CALVIN MCIL D_D static-RGB baseline.",
+      "train_folder": "calvin/pretrained_models/D_D_static_rgb_baseline",
+      "checkpoint": "calvin/pretrained_models/D_D_static_rgb_baseline/mcil_baseline.ckpt",
+      "model_seeds": {"official": null}
+    }
+  }
+}

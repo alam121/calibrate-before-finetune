@@ -1,0 +1,814 @@
+diff --git a/calvin_models/calvin_agent/evaluation/evaluate_policy.py b/calvin_models/calvin_agent/evaluation/evaluate_policy.py
+index 1f30e47..64992cc 100644
+--- a/calvin_models/calvin_agent/evaluation/evaluate_policy.py
++++ b/calvin_models/calvin_agent/evaluation/evaluate_policy.py
+@@ -1,5 +1,9 @@
++import re
++import imageio.v2 as imageio
+ import argparse
+ from collections import Counter, defaultdict
++import hashlib
++import json
+ import logging
+ import os
+ from pathlib import Path
+@@ -36,7 +40,278 @@ from calvin_env.envs.play_table_env import get_env
+ logger = logging.getLogger(__name__)
+ 
+ EP_LEN = 360
+-NUM_SEQUENCES = 1000
++NUM_SEQUENCES = 200
++
++
++_CLIENT_CALIBRATOR = None
++_CLIENT_CALIBRATOR_LOADED = False
++
++
++def _client_calibrator():
++    """Load an optional client-side task-free calibrator, once.
++
++    The OpenVLA path calibrates inside its policy server. Policies without a
++    server (the official MCIL baseline) have no such hook, so this applies the
++    same calibrator in the shared client path instead. Enabled only by
++    CALVIN_CLIENT_CALIBRATION_PATH, so every existing run is unaffected; never
++    set it together with the server-side variable or the correction is applied
++    twice.
++    """
++    global _CLIENT_CALIBRATOR, _CLIENT_CALIBRATOR_LOADED
++    if _CLIENT_CALIBRATOR_LOADED:
++        return _CLIENT_CALIBRATOR
++    _CLIENT_CALIBRATOR_LOADED = True
++    path = os.environ.get("CALVIN_CLIENT_CALIBRATION_PATH", "")
++    if not path:
++        return None
++    code = os.environ.get("CALVIN_TASK_FREE_CALIBRATION_CODE", "")
++    if code and code not in sys.path:
++        sys.path.insert(0, code)
++    from paper_experiments.task_free_calibration.calibrator import TaskFreeCalibrator
++
++    _CLIENT_CALIBRATOR = TaskFreeCalibrator.load(path)
++    logger.warning("[CALVIN_CLIENT] task-free calibration active: %s", path)
++    return _CLIENT_CALIBRATOR
++
++
++def _as_action_vector(action):
++    """Return a flat 7-vector regardless of policy output type.
++
++    Policies differ here: the OpenVLA client returns a numpy array, while the
++    MCIL baseline returns a CUDA torch tensor shaped (1, 1, 7).
++    """
++    if hasattr(action, "detach"):
++        action = action.detach().cpu().numpy()
++    return np.asarray(action, dtype=np.float32).reshape(-1)
++
++
++def _like_original(values, original):
++    """Return ``values`` in the same container type as ``original``.
++
++    The type must be preserved, not normalised: OpenVLA's path hands the raw
++    env a numpy array, while MCIL's path goes through CalvinEnvWrapper.step,
++    which calls ``.cpu().detach()`` on what it receives. Returning the wrong
++    one breaks whichever policy we did not test.
++    """
++    if hasattr(original, "detach"):
++        import torch
++
++        return torch.as_tensor(
++            np.asarray(values, dtype=np.float32), device=original.device
++        ).reshape(original.shape)
++    return values
++
++
++# CALVIN converts a normalised relative action to metres/radians with these
++# scales (calvin_env/robot/robot.py). A policy that emits absolute TCP targets
++# must be expressed in the same normalised delta space before an actuator
++# distortion or its inverse can be applied comparably.
++_MAX_REL_POS = 0.02
++_MAX_REL_ORN = 0.05
++
++
++def _current_tcp(obs):
++    """Current TCP pose (xyz + euler) from a CALVIN observation, else None."""
++    raw = None
++    if isinstance(obs, dict):
++        raw = obs.get("robot_obs_raw", obs.get("robot_obs"))
++    if raw is None:
++        return None
++    if hasattr(raw, "detach"):
++        raw = raw.detach().cpu().numpy()
++    raw = np.asarray(raw, dtype=np.float64).reshape(-1)
++    return raw[:6] if raw.size >= 6 else None
++
++
++def _wrap_angles(delta):
++    return (delta + np.pi) % (2 * np.pi) - np.pi
++
++
++def _absolute_to_normalised_delta(action, tcp):
++    out = np.empty(7, dtype=np.float64)
++    out[:3] = (action[:3] - tcp[:3]) / _MAX_REL_POS
++    out[3:6] = _wrap_angles(action[3:6] - tcp[3:6]) / _MAX_REL_ORN
++    out[6] = action[6]
++    return out
++
++
++def _normalised_delta_to_absolute(delta, tcp):
++    out = np.empty(7, dtype=np.float64)
++    out[:3] = tcp[:3] + delta[:3] * _MAX_REL_POS
++    out[3:6] = tcp[3:6] + delta[3:6] * _MAX_REL_ORN
++    out[6] = delta[6]
++    return out
++
++
++def _absolute_action_policy():
++    return os.environ.get("CALVIN_ABSOLUTE_ACTION_POLICY", "") == "1"
++
++
++_ACTION_TRACE = []
++_TRACE_KEY = [None]
++_TRACE_SEQ = [-1]
++
++
++def _flush_trace():
++    path = os.environ.get("CALVIN_ACTION_TRACE", "")
++    if path and _ACTION_TRACE:
++        with open(path, "w") as handle:
++            json.dump(_ACTION_TRACE, handle)
++
++
++def _trace_actions(raw, final, obs):
++    """Record (policy action, actuated action, TCP) when tracing is enabled.
++
++    Under an exact interface inverse the actuated action must equal the policy
++    action at every timestep. If it does and trajectories still diverge, the
++    cause is downstream of action processing; if it does not, the pipeline is at
++    fault. Enabled only by CALVIN_ACTION_TRACE.
++    """
++    path = os.environ.get("CALVIN_ACTION_TRACE", "")
++    if not path:
++        return
++    def arr(x):
++        if x is None:
++            return None
++        if hasattr(x, "detach"):
++            x = x.detach().cpu().numpy()
++        return np.asarray(x, dtype=np.float64).reshape(-1).tolist()
++    robot = obs.get("robot_obs_raw", obs.get("robot_obs")) if isinstance(obs, dict) else None
++    scene = obs.get("scene_obs") if isinstance(obs, dict) else None
++    # Hash the visual observation too. Comparing only the final action assumes
++    # everything upstream follows; the quantity that matters is the first
++    # variable that differs, which may be the policy's next input.
++    img = {}
++    rgb = obs.get("rgb_obs") if isinstance(obs, dict) else None
++    if isinstance(rgb, dict):
++        for cam, frame in rgb.items():
++            if hasattr(frame, "detach"):
++                frame = frame.detach().cpu().numpy()
++            arr = np.ascontiguousarray(np.asarray(frame))
++            img[cam] = hashlib.sha1(arr.tobytes()).hexdigest()[:16]
++    _ACTION_TRACE.append({
++        "ep": _TRACE_KEY[0],
++        "raw": _as_action_vector(raw).tolist(),
++        "final": _as_action_vector(final).tolist(),
++        "robot_obs": arr(robot),
++        "img": img,
++        "scene_obs": arr(scene),
++    })
++    if len(_ACTION_TRACE) % 200 == 0:
++        _flush_trace()
++
++
++_EPS_STEP = [0]
++
++
++def _inject_epsilon(action):
++    """Add a perturbation of controlled magnitude to the commanded action.
++
++    Causal control for the divergence mechanism. The oracle inverse differs
++    from the clean path only by a float32 round-trip, so if a perturbation of
++    that magnitude alone reproduces the performance drop, the cause is the
++    policy's sensitivity rather than anything in the interface machinery.
++
++    The direction is drawn from a step-indexed generator so a run is
++    reproducible and two runs at the same epsilon are identical.
++    """
++    eps = float(os.environ.get("CALVIN_ACTION_EPSILON", "0") or 0.0)
++    if eps == 0.0:
++        return action
++    values = _as_action_vector(action).astype(np.float64)
++    rng = np.random.default_rng(_EPS_STEP[0])
++    _EPS_STEP[0] += 1
++    direction = rng.standard_normal(6)
++    direction /= max(np.linalg.norm(direction), 1e-12)
++    values[:6] += eps * direction
++    return _like_original(values, action)
++
++
++def _apply_interface_traced(action, obs):
++    final = _apply_interface(_inject_epsilon(action), obs)
++    _trace_actions(action, final, obs)
++    return final
++
++
++def _apply_interface(action, obs):
++    """Calibrate then distort, in normalised relative-action space.
++
++    Policies parameterise their output differently -- OpenVLA emits a
++    normalised relative action, the MCIL baseline an absolute TCP target -- but
++    an actuator mismatch corrupts *motion*, so the distortion and its inverse
++    belong in delta space for both. For an absolute-action policy we convert to
++    a normalised delta against the current TCP, apply the interface there, and
++    convert back.
++    """
++    if not _absolute_action_policy():
++        return _deployment_action(_calibrate_action(action))
++    tcp = _current_tcp(obs)
++    if tcp is None:
++        return _deployment_action(_calibrate_action(action))
++    absolute = _as_action_vector(action)
++    delta = _absolute_to_normalised_delta(absolute, tcp)
++    delta = _as_action_vector(_deployment_action(_calibrate_action(delta)))
++    return _like_original(_normalised_delta_to_absolute(delta, tcp), action)
++
++
++def _calibrate_action(action):
++    """Map a source-policy action into target action space before actuation."""
++    calibrator = _client_calibrator()
++    if calibrator is None:
++        return action
++    return _like_original(calibrator.map_action(_as_action_vector(action)), action)
++
++
++def _deployment_nonlinearity(arm):
++    """Optional element-wise non-affine actuator response (rebuttal experiment).
++
++    CALVIN_DEPLOYMENT_NONLINEAR is JSON: {"kind": "tanh", "k": 2.0} (saturating),
++    {"kind": "power", "gamma": 0.6} (power-law gain) or {"kind": "deadband", "width": 0.15}.
++    Unset -> identity, so every earlier protocol is unchanged.
++    """
++    payload = os.environ.get("CALVIN_DEPLOYMENT_NONLINEAR", "")
++    if not payload:
++        return arm
++    spec = json.loads(payload)
++    x = np.asarray(arm, dtype=np.float32)
++    if spec["kind"] == "tanh":
++        k = float(spec["k"])
++        return (np.tanh(k * x) / np.tanh(k)).astype(np.float32)
++    if spec["kind"] == "power":
++        return (np.sign(x) * np.abs(x) ** float(spec["gamma"])).astype(np.float32)
++    if spec["kind"] == "deadband":
++        w = float(spec["width"])
++        return (np.sign(x) * np.maximum(np.abs(x) - w, 0.0) / (1.0 - w)).astype(np.float32)
++    raise ValueError(f"unknown CALVIN_DEPLOYMENT_NONLINEAR kind {spec['kind']}")
++
++
++def _deployment_action(action):
++    """Apply an optional hidden deployment actuator interface."""
++    matrix_payload = os.environ.get("CALVIN_DEPLOYMENT_ACTION_MATRIX", "")
++    gripper_polarity = float(
++        os.environ.get("CALVIN_DEPLOYMENT_GRIPPER_POLARITY", "1")
++    )
++    if not matrix_payload and gripper_polarity == 1.0 \
++            and not os.environ.get("CALVIN_DEPLOYMENT_NONLINEAR", ""):
++        return action
++    transformed = _as_action_vector(action).copy()
++    if transformed.shape[-1] < 7:
++        raise ValueError(
++            f"deployment action must have at least 7 values, got {transformed.shape}"
++        )
++    if matrix_payload:
++        matrix = np.asarray(json.loads(matrix_payload), dtype=np.float32)
++        if matrix.shape != (6, 6):
++            raise ValueError(
++                "CALVIN_DEPLOYMENT_ACTION_MATRIX must be 6x6, "
++                f"got {matrix.shape}"
++            )
++        transformed[:6] = transformed[:6] @ matrix
++    transformed[:6] = _deployment_nonlinearity(transformed[:6])
++    transformed[6] = gripper_polarity * transformed[6]
++    transformed[:6] = np.clip(transformed[:6], -1.0, 1.0)
++    transformed[6] = 1.0 if transformed[6] >= 0.0 else -1.0
++    return _like_original(transformed, action)
+ 
+ 
+ def get_epoch(checkpoint):
+@@ -56,27 +331,69 @@ def make_env(dataset_path):
+ 
+ class CustomModel(CalvinBaseModel):
+     def __init__(self):
+-        logger.warning("Please implement these methods as an interface to your custom model architecture.")
+-        raise NotImplementedError
++        logger.warning("[CALVIN_CLIENT_MODEL] Sending observations to external policy server.")
++        self.step_counter = 0
++        self.server_url = "http://127.0.0.1:8008"
+ 
+     def reset(self):
+-        """
+-        This is called
+-        """
+-        raise NotImplementedError
++        self.step_counter = 0
+ 
+     def step(self, obs, goal):
+-        """
+-        Args:
+-            obs: environment observations
+-            goal: embedded language goal
+-        Returns:
+-            action: predicted action
+-        """
+-        raise NotImplementedError
++        import base64
++        import io
++        import time
++        import requests
++        from PIL import Image
++
++        self.step_counter += 1
++
++        rgb_static = obs["rgb_obs"]["rgb_static"]
++        rgb_gripper = obs["rgb_obs"]["rgb_gripper"]
++        robot_obs = obs["robot_obs"].astype(float).tolist()
++
++        def encode_png(arr):
++            buf = io.BytesIO()
++            Image.fromarray(arr).save(buf, format="PNG")
++            return base64.b64encode(buf.getvalue()).decode("utf-8")
++
++        payload = {
++            "goal": goal,
++            "rgb_static_png_b64": encode_png(rgb_static),
++            "rgb_gripper_png_b64": encode_png(rgb_gripper),
++            "robot_obs": robot_obs,
++            "step_counter": self.step_counter,
++        }
++
++        t0 = time.perf_counter()
++        r = requests.post(self.server_url, json=payload, timeout=20)
++        r.raise_for_status()
++        out = r.json()
++        client_latency_ms = (time.perf_counter() - t0) * 1000
++
++        action = np.array(out["action"], dtype=np.float32)
++
++        if self.step_counter <= 3:
++            print(
++                "[CALVIN_CLIENT]",
++                "goal=", goal,
++                "action=", action,
++                "server_latency_ms=", out.get("latency_ms"),
++                "client_latency_ms=", round(client_latency_ms, 2),
++            )
+ 
++        return action
+ 
+-def evaluate_policy(model, env, epoch, eval_log_dir=None, debug=False, create_plan_tsne=False):
++
++def evaluate_policy(
++    model,
++    env,
++    epoch,
++    eval_log_dir=None,
++    debug=False,
++    create_plan_tsne=False,
++    num_sequences=NUM_SEQUENCES,
++    sequence_seed=0,
++):
+     """
+     Run this function to evaluate a model on the CALVIN challenge.
+ 
+@@ -98,17 +415,62 @@ def evaluate_policy(model, env, epoch, eval_log_dir=None, debug=False, create_pl
+ 
+     eval_log_dir = get_log_dir(eval_log_dir)
+ 
+-    eval_sequences = get_sequences(NUM_SEQUENCES)
++    eval_sequences = get_sequences(num_sequences, sequence_seed=sequence_seed)
++
++    # Single-task probe (off unless set): CALVIN_FIRST_TASK_FAMILIES = JSON {family: [task, ...]}.
++    # Keeps the official sequences whose FIRST task is in a family (so the start is feasible by
++    # construction and identical for every condition), at most CALVIN_FIRST_TASK_LIMIT per family
++    # in official order, and evaluates only that first task.
++    first_task_probe = []
++    _families = os.environ.get("CALVIN_FIRST_TASK_FAMILIES", "")
++    if _families:
++        _families = json.loads(_families)
++        _limit = int(os.environ.get("CALVIN_FIRST_TASK_LIMIT", "0") or 0)
++        _picked, _counts = [], Counter()
++        for _index, (_state, _sequence) in enumerate(eval_sequences):
++            for _family, _tasks in _families.items():
++                if _sequence[0] in _tasks and (not _limit or _counts[_family] < _limit):
++                    _picked.append((_state, _sequence[:1]))
++                    first_task_probe.append({"official_index": _index, "family": _family, "task": _sequence[0]})
++                    _counts[_family] += 1
++        eval_sequences = _picked
++        print(f"[FIRST_TASK_PROBE] {dict(_counts)} single-task starts", flush=True)
+ 
+     results = []
+     plans = defaultdict(list)
++    task_attempts = Counter()
++    task_successes = Counter()
+ 
+     if not debug:
+         eval_sequences = tqdm(eval_sequences, position=0, leave=True)
+ 
+     for initial_state, eval_sequence in eval_sequences:
+-        result = evaluate_sequence(env, model, task_oracle, initial_state, eval_sequence, val_annotations, plans, debug)
++        result = evaluate_sequence(
++            env,
++            model,
++            task_oracle,
++            initial_state,
++            eval_sequence,
++            val_annotations,
++            plans,
++            debug,
++            task_attempts,
++            task_successes,
++        )
+         results.append(result)
++        # Per-sequence chain lengths, in evaluation order. Conditions share the
++        # same sequence set, so this is what paired tests (McNemar, paired
++        # bootstrap) need; per-task aggregates cannot support them.
++        try:
++            with open(Path(eval_log_dir) / "per_sequence_results.json", "w") as _fh:
++                json.dump({"sequence_seed": sequence_seed,
++                           "chain_lengths": [int(r) for r in results]}, _fh)
++            if first_task_probe:
++                with open(Path(eval_log_dir) / "first_task_results.json", "w") as _fh:
++                    json.dump([dict(_entry, success=bool(_result)) for _entry, _result
++                               in zip(first_task_probe, results)], _fh, indent=1)
++        except Exception:
++            pass
+         if not debug:
+             eval_sequences.set_description(
+                 " ".join([f"{i + 1}/5 : {v * 100:.1f}% |" for i, v in enumerate(count_success(results))]) + "|"
+@@ -118,10 +480,49 @@ def evaluate_policy(model, env, epoch, eval_log_dir=None, debug=False, create_pl
+         create_tsne(plans, eval_log_dir, epoch)
+     print_and_save(results, eval_sequences, eval_log_dir, epoch)
+ 
++    per_task = {}
++    for task in sorted(task_attempts):
++        attempts = int(task_attempts[task])
++        successes = int(task_successes[task])
++        per_task[task] = {
++            "attempts": attempts,
++            "successes": successes,
++            "success_rate": successes / attempts if attempts else 0.0,
++        }
++    per_task_path = Path(eval_log_dir) / f"per_task_results_{epoch}.json"
++    with per_task_path.open("w") as handle:
++        json.dump(
++            {
++                "num_sequences": num_sequences,
++                "average_successful_sequence_length": float(np.mean(results)),
++                "per_task": per_task,
++            },
++            handle,
++            indent=2,
++        )
++    print("Per-task CALVIN results:")
++    for task, values in per_task.items():
++        print(
++            f"  {task}: {values['successes']}/{values['attempts']} "
++            f"({values['success_rate'] * 100:.1f}%)"
++        )
++    print("Saved per-task results:", per_task_path)
++
+     return results
+ 
+ 
+-def evaluate_sequence(env, model, task_checker, initial_state, eval_sequence, val_annotations, plans, debug):
++def evaluate_sequence(
++    env,
++    model,
++    task_checker,
++    initial_state,
++    eval_sequence,
++    val_annotations,
++    plans,
++    debug,
++    task_attempts=None,
++    task_successes=None,
++):
+     """
+     Evaluates a sequence of language instructions.
+     """
+@@ -135,15 +536,188 @@ def evaluate_sequence(env, model, task_checker, initial_state, eval_sequence, va
+         print()
+         print(f"Evaluating sequence: {' -> '.join(eval_sequence)}")
+         print("Subtask: ", end="")
+-    for subtask in eval_sequence:
++    _TRACE_SEQ[0] += 1
++    for _subtask_index, subtask in enumerate(eval_sequence):
++        _TRACE_KEY[0] = f"{_TRACE_SEQ[0]}:{_subtask_index}:{subtask}"
++        if task_attempts is not None:
++            task_attempts[subtask] += 1
+         success = rollout(env, model, task_checker, subtask, val_annotations, plans, debug)
+         if success:
++            if task_successes is not None:
++                task_successes[subtask] += 1
+             success_counter += 1
+         else:
+             return success_counter
+     return success_counter
+ 
+ 
++
++def _calvin_video_enabled():
++    return os.environ.get("CALVIN_SAVE_VIDEO", "0").lower() in ["1", "true", "yes", "y"]
++
++
++def _append_calvin_frame(frames, obs):
++    if not _calvin_video_enabled():
++        return
++
++    try:
++        frame = None
++
++        if isinstance(obs, dict):
++            if "rgb_obs" in obs and isinstance(obs["rgb_obs"], dict):
++                if "rgb_static" in obs["rgb_obs"]:
++                    frame = obs["rgb_obs"]["rgb_static"]
++                elif "rgb_gripper" in obs["rgb_obs"]:
++                    frame = obs["rgb_obs"]["rgb_gripper"]
++
++            if frame is None and "rgb_static" in obs:
++                frame = obs["rgb_static"]
++            if frame is None and "image" in obs:
++                frame = obs["image"]
++
++        if frame is None:
++            print(f"[CALVIN_VIDEO_DEBUG] could not find frame. obs type={type(obs)}", flush=True)
++            if isinstance(obs, dict):
++                print(f"[CALVIN_VIDEO_DEBUG] obs keys={list(obs.keys())}", flush=True)
++            return
++
++        # Handle torch tensors on GPU
++        if hasattr(frame, "detach"):
++            frame = frame.detach()
++        if hasattr(frame, "cpu"):
++            frame = frame.cpu()
++
++        frame = np.asarray(frame)
++
++        # Remove batch dimension if present: B,C,H,W or B,H,W,C
++        if frame.ndim == 4:
++            frame = frame[0]
++
++        # Convert CHW to HWC
++        if frame.ndim == 3 and frame.shape[0] in [1, 3, 4] and frame.shape[-1] not in [1, 3, 4]:
++            frame = np.transpose(frame, (1, 2, 0))
++
++        # If grayscale, convert to 3-channel
++        if frame.ndim == 2:
++            frame = np.stack([frame, frame, frame], axis=-1)
++
++        # Convert float image to uint8
++        if frame.dtype != np.uint8:
++            fmin = float(frame.min())
++            fmax = float(frame.max())
++
++            # Common normalized tensor range: [-1, 1]
++            if fmin < 0.0 and fmax <= 1.0:
++                frame = ((frame + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
++
++            # Common normalized range: [0, 1]
++            elif fmax <= 1.0:
++                frame = (frame * 255.0).clip(0, 255).astype(np.uint8)
++
++            # Already image-like range: [0, 255]
++            else:
++                frame = frame.clip(0, 255).astype(np.uint8)
++
++        frame = np.ascontiguousarray(frame)
++        frames.append(frame.copy())
++
++    except Exception as e:
++        print(f"[CALVIN_VIDEO_DEBUG] append failed: {repr(e)}", flush=True)
++
++
++def _save_calvin_video(frames, subtask, success):
++    print(f"[CALVIN_VIDEO_DEBUG] enabled={_calvin_video_enabled()} frames={len(frames)} subtask={subtask} success={success}", flush=True)
++
++    try:
++        if not _calvin_video_enabled():
++            print("[CALVIN_VIDEO_DEBUG] CALVIN_SAVE_VIDEO is not enabled", flush=True)
++            return
++
++        if not frames:
++            print("[CALVIN_VIDEO_DEBUG] no frames collected", flush=True)
++            return
++
++        status = "success" if success else "failure"
++        tag = os.environ.get("CALVIN_VIDEO_TAG", "calvin")
++
++        max_success = int(os.environ.get("CALVIN_MAX_SUCCESS_VIDEOS", "3"))
++        max_failure = int(os.environ.get("CALVIN_MAX_FAILURE_VIDEOS", "3"))
++        max_keep = max_success if success else max_failure
++
++        if max_keep <= 0:
++            return
++
++        video_dir = Path.home() / "vla_thesis" / "final_results" / "calvin_selected_videos"
++        video_dir.mkdir(parents=True, exist_ok=True)
++
++        existing = sorted(video_dir.glob(f"{tag}_{status}_*.mp4"))
++        if len(existing) >= max_keep:
++            print(f"[CALVIN_VIDEO_DEBUG] already have {len(existing)} {status} videos for tag={tag}", flush=True)
++            return
++
++        safe_task = re.sub(r"[^a-zA-Z0-9_]+", "_", str(subtask))[:80]
++        out_path = video_dir / f"{tag}_{status}_{safe_task}_{len(existing)+1:02d}.mp4"
++
++        clean_frames = []
++        for fr in frames:
++            fr = np.asarray(fr)
++
++            # CALVIN may provide frames as 1x1x3xHxW or 1x3xHxW.
++            # Remove leading singleton batch/time dimensions until image remains.
++            while fr.ndim > 3 and fr.shape[0] == 1:
++                fr = fr[0]
++
++            # If still 4D, keep first frame/batch item.
++            if fr.ndim == 4:
++                fr = fr[0]
++
++            # Convert CHW to HWC: 3xHxW -> HxWx3
++            if fr.ndim == 3 and fr.shape[0] in [1, 3, 4]:
++                fr = np.transpose(fr, (1, 2, 0))
++
++            # Grayscale to RGB
++            if fr.ndim == 2:
++                fr = np.stack([fr, fr, fr], axis=-1)
++
++            # Drop alpha if RGBA
++            if fr.ndim == 3 and fr.shape[-1] == 4:
++                fr = fr[..., :3]
++
++            # Force 1-channel image to RGB
++            if fr.ndim == 3 and fr.shape[-1] == 1:
++                fr = np.repeat(fr, 3, axis=-1)
++
++            # Final safety check
++            if fr.ndim != 3 or fr.shape[-1] != 3:
++                print(f"[CALVIN_VIDEO] skipping bad frame shape={fr.shape}", flush=True)
++                continue
++
++            if fr.dtype != np.uint8:
++                fmin = float(fr.min())
++                fmax = float(fr.max())
++
++                if fmin < 0.0 and fmax <= 1.0:
++                    fr = ((fr + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
++                elif fmax <= 1.0:
++                    fr = (fr * 255.0).clip(0, 255).astype(np.uint8)
++                else:
++                    fr = fr.clip(0, 255).astype(np.uint8)
++
++            fr = np.ascontiguousarray(fr)
++            clean_frames.append(fr)
++
++        print(f"[CALVIN_VIDEO_DEBUG] saving {len(clean_frames)} frames to {out_path}", flush=True)
++        print(f"[CALVIN_VIDEO_DEBUG] first frame shape={clean_frames[0].shape} dtype={clean_frames[0].dtype}", flush=True)
++
++        imageio.mimsave(str(out_path), clean_frames, fps=15, macro_block_size=1)
++
++        print(f"[CALVIN_VIDEO] saved {out_path}", flush=True)
++
++    except Exception as e:
++        print(f"[CALVIN_VIDEO] failed: {repr(e)}", flush=True)
++        return
++
++
+ def rollout(env, model, task_oracle, subtask, val_annotations, plans, debug):
+     """
+     Run the actual rollout on one subtask (which is one natural language instruction).
+@@ -152,6 +726,8 @@ def rollout(env, model, task_oracle, subtask, val_annotations, plans, debug):
+         print(f"{subtask} ", end="")
+         time.sleep(0.5)
+     obs = env.get_obs()
++    frames = []
++    _append_calvin_frame(frames, obs)
+     # get lang annotation for subtask
+     lang_annotation = val_annotations[subtask][0]
+     model.reset()
+@@ -159,7 +735,8 @@ def rollout(env, model, task_oracle, subtask, val_annotations, plans, debug):
+ 
+     for step in range(EP_LEN):
+         action = model.step(obs, lang_annotation)
+-        obs, _, _, current_info = env.step(action)
++        obs, _, _, current_info = env.step(_apply_interface_traced(action, obs))
++        _append_calvin_frame(frames, obs)
+         if debug:
+             img = env.render(mode="rgb_array")
+             join_vis_lang(img, lang_annotation)
+@@ -173,9 +750,11 @@ def rollout(env, model, task_oracle, subtask, val_annotations, plans, debug):
+         if len(current_task_info) > 0:
+             if debug:
+                 print(colored("success", "green"), end=" ")
++            _save_calvin_video(frames, subtask, True)
+             return True
+     if debug:
+         print(colored("fail", "red"), end=" ")
++    _save_calvin_video(frames, subtask, False)
+     return False
+ 
+ 
+@@ -216,13 +795,33 @@ def main():
+     parser.add_argument("--eval_log_dir", default=None, type=str, help="Where to log the evaluation results.")
+ 
+     parser.add_argument("--device", default=0, type=int, help="CUDA device")
++    parser.add_argument(
++        "--num_sequences",
++        default=NUM_SEQUENCES,
++        type=int,
++        help="Number of CALVIN five-instruction sequences to evaluate.",
++    )
++    parser.add_argument(
++        "--sequence_seed",
++        default=0,
++        type=int,
++        help="Sequence-generation seed. Keep 0 for official results; use a disjoint seed for development.",
++    )
+     args = parser.parse_args()
+ 
+     # evaluate a custom model
+     if args.custom_model:
+         model = CustomModel()
+         env = make_env(args.dataset_path)
+-        evaluate_policy(model, env, debug=args.debug)
++        evaluate_policy(
++            model,
++            env,
++            epoch="openvla_oft_libero_spatial_on_calvin_debug",
++            eval_log_dir=args.eval_log_dir,
++            debug=args.debug,
++            num_sequences=args.num_sequences,
++            sequence_seed=args.sequence_seed,
++        )
+     else:
+         assert "train_folder" in args
+ 
+@@ -249,7 +848,16 @@ def main():
+                 env=env,
+                 device_id=args.device,
+             )
+-            evaluate_policy(model, env, epoch, eval_log_dir=args.eval_log_dir, debug=args.debug, create_plan_tsne=True)
++            evaluate_policy(
++                model,
++                env,
++                epoch,
++                eval_log_dir=args.eval_log_dir,
++                debug=args.debug,
++                create_plan_tsne=True,
++                num_sequences=args.num_sequences,
++                sequence_seed=args.sequence_seed,
++            )
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/calvin_models/calvin_agent/evaluation/multistep_sequences.py b/calvin_models/calvin_agent/evaluation/multistep_sequences.py
+index cf66915..1a70081 100644
+--- a/calvin_models/calvin_agent/evaluation/multistep_sequences.py
++++ b/calvin_models/calvin_agent/evaluation/multistep_sequences.py
+@@ -331,8 +331,8 @@ def check_sequence(state, seq):
+ 
+ 
+ def get_sequences_for_state2(args):
+-    state, num_sequences, i = args
+-    np.random.seed(i)
++    state, num_sequences, i, sequence_seed = args
++    np.random.seed(sequence_seed * 1_000_003 + i)
+     seq_len = 5
+     results = []
+ 
+@@ -348,7 +348,7 @@ def flatten(t):
+ 
+ 
+ @functools.lru_cache
+-def get_sequences(num_sequences=1000, num_workers=None):
++def get_sequences(num_sequences=1000, num_workers=None, sequence_seed=0):
+     possible_conditions = {
+         "led": [0, 1],
+         "lightbulb": [0, 1],
+@@ -367,12 +367,18 @@ def get_sequences(num_sequences=1000, num_workers=None):
+     num_sequences_per_state = list(map(len, np.array_split(range(num_sequences), len(initial_states))))
+     logger.info("Start generating evaluation sequences.")
+     # set the numpy seed temporarily to 0
+-    with temp_seed(0):
++    with temp_seed(sequence_seed):
+         num_workers = multiprocessing.cpu_count() if num_workers is None else num_workers
+         with ProcessPoolExecutor(max_workers=num_workers) as executor:
+             results = flatten(
+                 executor.map(
+-                    get_sequences_for_state2, zip(initial_states, num_sequences_per_state, range(len(initial_states)))
++                    get_sequences_for_state2,
++                    zip(
++                        initial_states,
++                        num_sequences_per_state,
++                        range(len(initial_states)),
++                        [sequence_seed] * len(initial_states),
++                    ),
+                 )
+             )
+         results = list(zip(np.repeat(initial_states, num_sequences_per_state), results))
